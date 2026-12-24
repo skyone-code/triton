@@ -6,10 +6,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#if defined(__APPLE__)
-#include <sys/mman.h>
-#include <unistd.h>
-#endif
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
 
@@ -23,25 +19,7 @@
 #define CU_LAUNCH_ATTRIBUTE_SHARED_MEMORY_MODE 18
 #endif
 
-#ifdef __APPLE__
-// NVK's libcuda_nvk.dylib does not export these optional driver entry points.
-// cuCtx{Get,Set}Limit only configure the device-side printf FIFO and
-// cuFuncSetCacheConfig only selects L1/shared carve-out; both are safe no-ops.
-static CUresult triton_nvk_cuCtxGetLimit(size_t *pvalue, CUlimit limit) {
-  if (pvalue != NULL)
-    *pvalue = 0;
-  return CUDA_SUCCESS;
-}
-static CUresult triton_nvk_cuCtxSetLimit(CUlimit limit, size_t value) {
-  return CUDA_SUCCESS;
-}
-static CUresult triton_nvk_cuFuncSetCacheConfig(CUfunction func,
-                                                CUfunc_cache config) {
-  return CUDA_SUCCESS;
-}
-#define cuCtxGetLimit triton_nvk_cuCtxGetLimit
-#define cuCtxSetLimit triton_nvk_cuCtxSetLimit
-#define cuFuncSetCacheConfig triton_nvk_cuFuncSetCacheConfig
+#if defined(__APPLE__)
 #define TRITON_LIBCUDA_DLOPEN_NAME "libcuda_nvk.dylib"
 #else
 #define TRITON_LIBCUDA_DLOPEN_NAME "libcuda.so.1"
@@ -329,31 +307,6 @@ static PyObject *loadBinary(PyObject *self, PyObject *args) {
   // create driver handles
   CUcontext pctx = 0;
 
-  // NVK's cuModuleLoadData has no size argument and derives the cubin extent
-  // from the end of the VM region holding the pointer.  A Python bytes object
-  // can sit near the end of a malloc region, which made the derived extent
-  // smaller than the cubin and the load fail with CUDA_ERROR_INVALID_IMAGE.
-  // Stage the image in its own page-aligned anonymous mapping so the whole
-  // cubin is always inside the readable region.
-  const char *cubin_image = data;
-  size_t cubin_map_size = 0;
-#ifdef __APPLE__
-  if (data_size > 0) {
-    long page_size = sysconf(_SC_PAGESIZE);
-    if (page_size <= 0)
-      page_size = 4096;
-    size_t map_size =
-        ((size_t)data_size + (size_t)page_size - 1) & ~((size_t)page_size - 1);
-    void *map = mmap(NULL, map_size, PROT_READ | PROT_WRITE,
-                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (map != MAP_FAILED) {
-      memcpy(map, data, (size_t)data_size);
-      cubin_image = (const char *)map;
-      cubin_map_size = map_size;
-    }
-  }
-#endif
-
   Py_BEGIN_ALLOW_THREADS;
   CUDA_CHECK_AND_RETURN_NULL_ALLOW_THREADS(cuCtxGetCurrent(&pctx));
   if (!pctx) {
@@ -362,24 +315,14 @@ static PyObject *loadBinary(PyObject *self, PyObject *args) {
     CUDA_CHECK_AND_RETURN_NULL_ALLOW_THREADS(cuCtxSetCurrent(pctx));
   }
 
-  CUresult load_result = cuModuleLoadData(&mod, cubin_image);
-  if (cubin_map_size != 0) {
-    munmap((void *)cubin_image, cubin_map_size);
-  }
-  CUDA_CHECK_AND_RETURN_NULL_ALLOW_THREADS(load_result);
+  CUDA_CHECK_AND_RETURN_NULL_ALLOW_THREADS(cuModuleLoadData(&mod, data));
   CUDA_CHECK_AND_RETURN_NULL_ALLOW_THREADS(
       cuModuleGetFunction(&fun, mod, name));
   // get allocated registers and spilled registers from the function
   CUDA_CHECK_AND_RETURN_NULL_ALLOW_THREADS(
       cuFuncGetAttribute(&n_regs, CU_FUNC_ATTRIBUTE_NUM_REGS, fun));
-  // NVK reports CUDA_ERROR_NOT_SUPPORTED for LOCAL_SIZE_BYTES on kernels
-  // whose stack size cannot be derived (e.g. cubins that call libdevice
-  // helpers such as __cuda_sm20_div_s64).  Spill counts are informational
-  // only, so fall back to zero instead of failing the module load.
-  CUresult local_result =
-      cuFuncGetAttribute(&n_spills, CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, fun);
-  if (local_result != CUDA_SUCCESS)
-    n_spills = 0;
+  CUDA_CHECK_AND_RETURN_NULL_ALLOW_THREADS(
+      cuFuncGetAttribute(&n_spills, CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, fun));
   n_spills /= 4;
   CUDA_CHECK_AND_RETURN_NULL_ALLOW_THREADS(cuFuncGetAttribute(
       &n_max_threads, CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK, fun));
@@ -453,10 +396,6 @@ typedef CUresult (*cuTensorMapEncodeIm2col_t)(
     CUtensorMapInterleave interleave, CUtensorMapSwizzle swizzle,
     CUtensorMapL2promotion l2Promotion, CUtensorMapFloatOOBfill oobFill);
 
-typedef CUresult (*cuLaunchKernelEx_t)(const CUlaunchConfig *config,
-                                       CUfunction f, void **kernelParams,
-                                       void **extra);
-
 #define defineGetFunctionHandle(name, symbolName)                              \
   static symbolName##_t name() {                                               \
     /* Open the shared library */                                              \
@@ -494,8 +433,6 @@ defineGetFunctionHandle(getCuTensorMapEncodeTiledHandle,
 
 defineGetFunctionHandle(getCuTensorMapEncodeIm2colHandle,
                         cuTensorMapEncodeIm2col);
-
-defineGetFunctionHandle(getLaunchKernelExHandle, cuLaunchKernelEx);
 
 static PyObject *occupancyMaxActiveClusters(PyObject *self, PyObject *args) {
   int clusterDim = -1, maxActiveClusters = -1;
@@ -1055,11 +992,6 @@ cleanup:
   return NULL;
 }
 
-// Resolved once under the GIL (see launchKernel); NULL when the loaded driver
-// does not export cuLaunchKernelEx (NVK on macOS).
-static cuLaunchKernelEx_t g_cuLaunchKernelExHandle = NULL;
-static int g_cuLaunchKernelExTried = 0;
-
 static void _launch(int gridX, int gridY, int gridZ, int num_warps,
                     int num_ctas, int launch_cooperative_grid, int launch_pdl,
                     int shared_memory, CUstream stream, CUfunction function,
@@ -1132,23 +1064,7 @@ static void _launch(int gridX, int gridY, int gridZ, int num_warps,
           function, CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED, 1));
     }
 
-    if (g_cuLaunchKernelExHandle == NULL) {
-      // Driver (e.g. NVK on macOS) lacks cuLaunchKernelEx. sm75 kernels launched
-      // here never use cluster/PDL/oversized-smem launch attributes, so the
-      // legacy cuLaunchKernel entry point is equivalent. Note: no Python C API
-      // calls here, the GIL is released around _launch().
-      if (num_ctas != 1 || launch_cooperative_grid != 0 || launch_pdl != 0) {
-        gpuAssert(CUDA_ERROR_NOT_SUPPORTED, __FILE__, __LINE__);
-        return;
-      }
-      CUresult legacyRes = cuLaunchKernel(
-          function, gridX, gridY, gridZ, 32 * num_warps, 1, 1, shared_memory,
-          stream, params, NULL);
-      gpuAssert(legacyRes, __FILE__, __LINE__);
-      return;
-    }
-
-    CUDA_CHECK(g_cuLaunchKernelExHandle(&config, function, params, 0));
+    CUDA_CHECK(cuLaunchKernelEx(&config, function, params, 0));
   }
 }
 
@@ -1185,12 +1101,6 @@ bool extractPointer(void *ptr, PyObject *obj) {
   }
   CUresult status = cuPointerGetAttribute(
       dev_ptr, CU_POINTER_ATTRIBUTE_DEVICE_POINTER, *dev_ptr);
-#ifdef __APPLE__
-  // NVK libcuda returns CUDA_ERROR_NOT_SUPPORTED for this query; treat the
-  // argument as a device pointer without extra validation.
-  if (status == CUDA_ERROR_NOT_SUPPORTED)
-    return true;
-#endif
   if (status == CUDA_ERROR_INVALID_VALUE) {
     PyErr_Format(PyExc_ValueError,
                  "Pointer argument cannot be accessed from Triton "
@@ -1554,13 +1464,6 @@ static PyObject *launchKernel(PyObject *self, PyObject *args) {
                         &global_scratch_obj, &profile_scratch_obj,
                         &arg_annotations, &signature, &kernel_args)) {
     return NULL;
-  }
-
-  if (!g_cuLaunchKernelExTried) {
-    g_cuLaunchKernelExTried = 1;
-    g_cuLaunchKernelExHandle = getLaunchKernelExHandle();
-    if (g_cuLaunchKernelExHandle == NULL)
-      PyErr_Clear();
   }
 
   // launch entry hook.
