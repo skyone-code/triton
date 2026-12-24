@@ -198,12 +198,17 @@ static PyObject *getDeviceProperties(PyObject *self, PyObject *args) {
       &multiprocessor_count, CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, device));
   CUDA_CHECK_AND_RETURN_NULL(
       cuDeviceGetAttribute(&warp_size, CU_DEVICE_ATTRIBUTE_WARP_SIZE, device));
-  CUDA_CHECK_AND_RETURN_NULL(cuDeviceGetAttribute(
-      &sm_clock_rate, CU_DEVICE_ATTRIBUTE_CLOCK_RATE, device));
-  CUDA_CHECK_AND_RETURN_NULL(cuDeviceGetAttribute(
-      &mem_clock_rate, CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE, device));
-  CUDA_CHECK_AND_RETURN_NULL(cuDeviceGetAttribute(
-      &mem_bus_width, CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH, device));
+  // NVK's libcuda does not implement the clock/bus-width attributes; they are
+  // informational only, so fall back to 0 instead of failing device query.
+  sm_clock_rate = 0;
+  mem_clock_rate = 0;
+  mem_bus_width = 0;
+  cuDeviceGetAttribute(&sm_clock_rate, CU_DEVICE_ATTRIBUTE_CLOCK_RATE,
+                       device);
+  cuDeviceGetAttribute(&mem_clock_rate, CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE,
+                       device);
+  cuDeviceGetAttribute(&mem_bus_width,
+                       CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH, device);
 
   return Py_BuildValue("{s:i, s:i, s:i, s:i, s:i, s:i, s:i}", "max_shared_mem",
                        max_shared_mem, "max_num_regs", max_num_regs,
@@ -420,7 +425,9 @@ typedef CUresult (*cuLaunchKernelEx_t)(const CUlaunchConfig *config,
       libName = TRITON_LIBCUDA_DLOPEN_NAME;                                    \
     void *libHandle = dlopen(libName, RTLD_LAZY);                              \
     if (!libHandle) {                                                          \
+      PyGILState_STATE gstate = PyGILState_Ensure();                           \
       PyErr_Format(PyExc_RuntimeError, "Failed to open %s", libName);          \
+      PyGILState_Release(gstate);                                              \
       return NULL;                                                             \
     }                                                                          \
     /* Clear any existing error */                                             \
@@ -429,8 +436,10 @@ typedef CUresult (*cuLaunchKernelEx_t)(const CUlaunchConfig *config,
     /* Check for errors */                                                     \
     const char *err = dlerror();                                               \
     if (err) {                                                                 \
+      PyGILState_STATE gstate = PyGILState_Ensure();                           \
       PyErr_Format(PyExc_RuntimeError,                                         \
                    "Failed to retrieve " #symbolName " from %s", libName);     \
+      PyGILState_Release(gstate);                                              \
       dlclose(libHandle);                                                      \
       return NULL;                                                             \
     }                                                                          \
@@ -1006,6 +1015,11 @@ cleanup:
   return NULL;
 }
 
+// Resolved once under the GIL (see launchKernel); NULL when the loaded driver
+// does not export cuLaunchKernelEx (NVK on macOS).
+static cuLaunchKernelEx_t g_cuLaunchKernelExHandle = NULL;
+static int g_cuLaunchKernelExTried = 0;
+
 static void _launch(int gridX, int gridY, int gridZ, int num_warps,
                     int num_ctas, int launch_cooperative_grid, int launch_pdl,
                     int shared_memory, CUstream stream, CUfunction function,
@@ -1013,10 +1027,6 @@ static void _launch(int gridX, int gridY, int gridZ, int num_warps,
   if (gridX * gridY * gridZ > 0) {
     // 4 attributes that we can currently pass maximum
     CUlaunchAttribute launchAttr[4];
-    static cuLaunchKernelEx_t cuLaunchKernelExHandle = NULL;
-    if (cuLaunchKernelExHandle == NULL) {
-      cuLaunchKernelExHandle = getLaunchKernelExHandle();
-    }
     CUlaunchConfig config;
     config.gridDimX = gridX * num_ctas;
     config.gridDimY = gridY;
@@ -1082,26 +1092,23 @@ static void _launch(int gridX, int gridY, int gridZ, int num_warps,
           function, CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED, 1));
     }
 
-    if (cuLaunchKernelExHandle == NULL) {
+    if (g_cuLaunchKernelExHandle == NULL) {
       // Driver (e.g. NVK on macOS) lacks cuLaunchKernelEx. sm75 kernels launched
       // here never use cluster/PDL/oversized-smem launch attributes, so the
-      // legacy cuLaunchKernel entry point is equivalent.
-      PyErr_Clear();
+      // legacy cuLaunchKernel entry point is equivalent. Note: no Python C API
+      // calls here, the GIL is released around _launch().
       if (num_ctas != 1 || launch_cooperative_grid != 0 || launch_pdl != 0) {
-        PyErr_SetString(PyExc_RuntimeError,
-                        "cuLaunchKernelEx is unavailable on this CUDA driver; "
-                        "cluster/PDL launches are unsupported");
+        gpuAssert(CUDA_ERROR_NOT_SUPPORTED, __FILE__, __LINE__);
         return;
       }
       CUresult legacyRes = cuLaunchKernel(
           function, gridX, gridY, gridZ, 32 * num_warps, 1, 1, shared_memory,
           stream, params, NULL);
-      if (!gpuAssert(legacyRes, __FILE__, __LINE__))
-        return;
+      gpuAssert(legacyRes, __FILE__, __LINE__);
       return;
     }
 
-    CUDA_CHECK(cuLaunchKernelExHandle(&config, function, params, 0));
+    CUDA_CHECK(g_cuLaunchKernelExHandle(&config, function, params, 0));
   }
 }
 
@@ -1138,6 +1145,12 @@ bool extractPointer(void *ptr, PyObject *obj) {
   }
   CUresult status = cuPointerGetAttribute(
       dev_ptr, CU_POINTER_ATTRIBUTE_DEVICE_POINTER, *dev_ptr);
+#ifdef __APPLE__
+  // NVK libcuda returns CUDA_ERROR_NOT_SUPPORTED for this query; treat the
+  // argument as a device pointer without extra validation.
+  if (status == CUDA_ERROR_NOT_SUPPORTED)
+    return true;
+#endif
   if (status == CUDA_ERROR_INVALID_VALUE) {
     PyErr_Format(PyExc_ValueError,
                  "Pointer argument cannot be accessed from Triton "
@@ -1501,6 +1514,13 @@ static PyObject *launchKernel(PyObject *self, PyObject *args) {
                         &global_scratch_obj, &profile_scratch_obj,
                         &arg_annotations, &signature, &kernel_args)) {
     return NULL;
+  }
+
+  if (!g_cuLaunchKernelExTried) {
+    g_cuLaunchKernelExTried = 1;
+    g_cuLaunchKernelExHandle = getLaunchKernelExHandle();
+    if (g_cuLaunchKernelExHandle == NULL)
+      PyErr_Clear();
   }
 
   // launch entry hook.
