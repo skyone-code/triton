@@ -73,11 +73,40 @@ def _build(name: str, src: str, srcdir: str, library_dirs: list[str], include_di
     custom_backend_dirs = knobs.build.backend_dirs
     include_dirs = include_dirs + [srcdir, py_include_dir, *custom_backend_dirs]
     # for -Wno-psabi, see https://gcc.gnu.org/bugzilla/show_bug.cgi?id=111047
-    cc_cmd = [cc, src, "-O3", "-shared", "-fPIC", "-Wno-psabi", "-o", so]
+    is_darwin = sys.platform == "darwin"
+    if is_darwin:
+        # Mach-O has no -shared/-fPIC semantics like ELF: build a dylib, allow Python
+        # symbols to resolve at load time, and link libraries by absolute path.
+        cc_cmd = [cc, src, "-O3", "-dynamiclib", "-fPIC", "-Wno-unused-command-line-argument", "-undefined",
+                  "dynamic_lookup"]
+    else:
+        cc_cmd = [cc, src, "-O3", "-shared", "-fPIC", "-Wno-psabi"]
     if language == "c++":
         cc_cmd.insert(3, "-std=c++17")
-    cc_cmd += [_library_flag(lib) for lib in libraries]
-    cc_cmd += [f"-L{dir}" for dir in library_dirs]
+    cc_cmd += ["-o", so]
+    if is_darwin:
+        for lib in libraries:
+            resolved = None
+            if os.path.isabs(lib) and os.path.exists(lib):
+                resolved = lib
+            elif lib.endswith((".dylib", ".a")):
+                for dir_ in library_dirs:
+                    cand = os.path.join(dir_, lib) if dir_ else lib
+                    if os.path.exists(cand):
+                        resolved = cand
+                        break
+            if resolved is not None:
+                cc_cmd.append(resolved)
+            elif lib.endswith(".dylib"):
+                # let the linker find it through -L below
+                cc_cmd.append(lib)
+            else:
+                cc_cmd.append(_library_flag(lib))
+        cc_cmd += [f"-L{dir}" for dir in library_dirs]
+        cc_cmd += [f"-Wl,-rpath,{dir}" for dir in library_dirs if dir]
+    else:
+        cc_cmd += [_library_flag(lib) for lib in libraries]
+        cc_cmd += [f"-L{dir}" for dir in library_dirs]
     cc_cmd += [f"-I{dir}" for dir in include_dirs if dir is not None]
     cc_cmd.extend(ccflags)
     subprocess.check_call(cc_cmd, stdout=subprocess.DEVNULL)

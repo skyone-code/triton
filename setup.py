@@ -398,7 +398,8 @@ class CMakeBuild(build_ext):
                                   cwd=cmake_dir)
 
 
-backends = [*BackendInstaller.copy(["nvidia", "amd"]), *BackendInstaller.copy_externals()]
+_active_backends = [b.strip() for b in os.getenv("TRITON_CODEGEN_BACKENDS", "nvidia,amd").split(",") if b.strip()]
+backends = [*BackendInstaller.copy(_active_backends), *BackendInstaller.copy_externals()]
 
 
 def get_package_dirs():

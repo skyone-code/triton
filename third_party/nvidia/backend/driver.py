@@ -15,7 +15,8 @@ from triton.backends.driver import GPUDriver, decompose_descriptor, expand_signa
 dirname = os.path.dirname(os.path.realpath(__file__))
 include_dirs = [os.path.join(dirname, "include")]
 libdevice_dir = os.path.join(dirname, "lib")
-libraries = ['libcuda.so.1']
+libraries = ['libcuda_nvk.dylib'] if sys.platform == "darwin" else ['libcuda.so.1']
+LIBCUDA_NAMES = ('libcuda_nvk.dylib', 'libcuda.dylib') if sys.platform == "darwin" else ('libcuda.so.1',)
 PyCUtensorMap = None
 PyKernelArg = None
 ARG_CONSTEXPR = None
@@ -27,6 +28,27 @@ ARG_TUPLE = None
 def libcuda_dirs():
     if env_libcuda_path := knobs.nvidia.libcuda_path:
         return [env_libcuda_path]
+
+    if sys.platform == "darwin":
+        # macOS: no ldconfig; the NVK CUDA compatibility layer ships libcuda_nvk.dylib.
+        candidates = []
+        for env_key in ("TRITON_NVK_LIBCUDA_DIR", "CUDA_LIBRARY_PATH"):
+            env_val = os.getenv(env_key)
+            if env_val:
+                candidates.extend(p for p in env_val.split(":") if p)
+        candidates += [
+            "/Library/SkyOneCode/cuda-sm75/lib",
+            "/Users/skyone/nvidia-macos/04-pytorch包/pytorch-216-sm75/sdk/bin",
+            "/Users/skyone/nvidia-macos/04-pytorch包/pytorch-sm75/sdk/bin",
+        ]
+        # Allow installing the runtime next to the package itself (wheel layout).
+        candidates.append(os.path.join(dirname, "lib"))
+        dirs = [path for path in candidates if os.path.exists(os.path.join(path, "libcuda_nvk.dylib"))]
+        msg = ('libcuda_nvk.dylib cannot be found!\n'
+               'Set TRITON_LIBCUDA_PATH to the directory containing libcuda_nvk.dylib, '
+               'or TRITON_NVK_LIBCUDA_DIR, or make sure /Library/SkyOneCode/cuda-sm75/lib exists.')
+        assert dirs, msg
+        return dirs
 
     libs = subprocess.check_output(["/sbin/ldconfig", "-p"]).decode(errors="ignore")
     # each line looks like the following:
@@ -53,9 +75,9 @@ def library_dirs():
 
 
 def _cuda_driver_is_active():
-    candidates = ["libcuda.so.1"]
+    candidates = list(LIBCUDA_NAMES)
     try:
-        candidates.extend([os.path.join(path, "libcuda.so.1") for path in libcuda_dirs()])
+        candidates.extend([os.path.join(path, LIBCUDA_NAMES[0]) for path in libcuda_dirs()])
     except Exception:
         pass
 

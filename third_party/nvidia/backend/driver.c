@@ -18,6 +18,30 @@
 #define CU_LAUNCH_ATTRIBUTE_SHARED_MEMORY_MODE 18
 #endif
 
+#ifdef __APPLE__
+// NVK's libcuda_nvk.dylib does not export these optional driver entry points.
+// cuCtx{Get,Set}Limit only configure the device-side printf FIFO and
+// cuFuncSetCacheConfig only selects L1/shared carve-out; both are safe no-ops.
+static CUresult triton_nvk_cuCtxGetLimit(size_t *pvalue, CUlimit limit) {
+  if (pvalue != NULL)
+    *pvalue = 0;
+  return CUDA_SUCCESS;
+}
+static CUresult triton_nvk_cuCtxSetLimit(CUlimit limit, size_t value) {
+  return CUDA_SUCCESS;
+}
+static CUresult triton_nvk_cuFuncSetCacheConfig(CUfunction func,
+                                                CUfunc_cache config) {
+  return CUDA_SUCCESS;
+}
+#define cuCtxGetLimit triton_nvk_cuCtxGetLimit
+#define cuCtxSetLimit triton_nvk_cuCtxSetLimit
+#define cuFuncSetCacheConfig triton_nvk_cuFuncSetCacheConfig
+#define TRITON_LIBCUDA_DLOPEN_NAME "libcuda_nvk.dylib"
+#else
+#define TRITON_LIBCUDA_DLOPEN_NAME "libcuda.so.1"
+#endif
+
 typedef struct {
   PyObject_HEAD;
   _Alignas(alignof(CUtensorMap)) CUtensorMap tensorMap;
@@ -391,9 +415,12 @@ typedef CUresult (*cuLaunchKernelEx_t)(const CUlaunchConfig *config,
 #define defineGetFunctionHandle(name, symbolName)                              \
   static symbolName##_t name() {                                               \
     /* Open the shared library */                                              \
-    void *libHandle = dlopen("libcuda.so.1", RTLD_LAZY);                       \
+    const char *libName = getenv("TRITON_NVK_LIBCUDA");                        \
+    if (libName == NULL || libName[0] == '\0')                                 \
+      libName = TRITON_LIBCUDA_DLOPEN_NAME;                                    \
+    void *libHandle = dlopen(libName, RTLD_LAZY);                              \
     if (!libHandle) {                                                          \
-      PyErr_SetString(PyExc_RuntimeError, "Failed to open libcuda.so.1");      \
+      PyErr_Format(PyExc_RuntimeError, "Failed to open %s", libName);          \
       return NULL;                                                             \
     }                                                                          \
     /* Clear any existing error */                                             \
@@ -402,8 +429,8 @@ typedef CUresult (*cuLaunchKernelEx_t)(const CUlaunchConfig *config,
     /* Check for errors */                                                     \
     const char *err = dlerror();                                               \
     if (err) {                                                                 \
-      PyErr_SetString(PyExc_RuntimeError,                                      \
-                      "Failed to retrieve " #symbolName " from libcuda.so.1"); \
+      PyErr_Format(PyExc_RuntimeError,                                         \
+                   "Failed to retrieve " #symbolName " from %s", libName);     \
       dlclose(libHandle);                                                      \
       return NULL;                                                             \
     }                                                                          \
@@ -1053,6 +1080,25 @@ static void _launch(int gridX, int gridY, int gridZ, int num_warps,
     if (num_ctas == 16) {
       CUDA_CHECK(cuFuncSetAttribute(
           function, CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED, 1));
+    }
+
+    if (cuLaunchKernelExHandle == NULL) {
+      // Driver (e.g. NVK on macOS) lacks cuLaunchKernelEx. sm75 kernels launched
+      // here never use cluster/PDL/oversized-smem launch attributes, so the
+      // legacy cuLaunchKernel entry point is equivalent.
+      PyErr_Clear();
+      if (num_ctas != 1 || launch_cooperative_grid != 0 || launch_pdl != 0) {
+        PyErr_SetString(PyExc_RuntimeError,
+                        "cuLaunchKernelEx is unavailable on this CUDA driver; "
+                        "cluster/PDL launches are unsupported");
+        return;
+      }
+      CUresult legacyRes = cuLaunchKernel(
+          function, gridX, gridY, gridZ, 32 * num_warps, 1, 1, shared_memory,
+          stream, params, NULL);
+      if (!gpuAssert(legacyRes, __FILE__, __LINE__))
+        return;
+      return;
     }
 
     CUDA_CHECK(cuLaunchKernelExHandle(&config, function, params, 0));
