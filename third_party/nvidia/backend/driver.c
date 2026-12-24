@@ -5,6 +5,11 @@
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#if defined(__APPLE__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
 
@@ -324,6 +329,31 @@ static PyObject *loadBinary(PyObject *self, PyObject *args) {
   // create driver handles
   CUcontext pctx = 0;
 
+  // NVK's cuModuleLoadData has no size argument and derives the cubin extent
+  // from the end of the VM region holding the pointer.  A Python bytes object
+  // can sit near the end of a malloc region, which made the derived extent
+  // smaller than the cubin and the load fail with CUDA_ERROR_INVALID_IMAGE.
+  // Stage the image in its own page-aligned anonymous mapping so the whole
+  // cubin is always inside the readable region.
+  const char *cubin_image = data;
+  size_t cubin_map_size = 0;
+#ifdef __APPLE__
+  if (data_size > 0) {
+    long page_size = sysconf(_SC_PAGESIZE);
+    if (page_size <= 0)
+      page_size = 4096;
+    size_t map_size =
+        ((size_t)data_size + (size_t)page_size - 1) & ~((size_t)page_size - 1);
+    void *map = mmap(NULL, map_size, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (map != MAP_FAILED) {
+      memcpy(map, data, (size_t)data_size);
+      cubin_image = (const char *)map;
+      cubin_map_size = map_size;
+    }
+  }
+#endif
+
   Py_BEGIN_ALLOW_THREADS;
   CUDA_CHECK_AND_RETURN_NULL_ALLOW_THREADS(cuCtxGetCurrent(&pctx));
   if (!pctx) {
@@ -332,14 +362,24 @@ static PyObject *loadBinary(PyObject *self, PyObject *args) {
     CUDA_CHECK_AND_RETURN_NULL_ALLOW_THREADS(cuCtxSetCurrent(pctx));
   }
 
-  CUDA_CHECK_AND_RETURN_NULL_ALLOW_THREADS(cuModuleLoadData(&mod, data));
+  CUresult load_result = cuModuleLoadData(&mod, cubin_image);
+  if (cubin_map_size != 0) {
+    munmap((void *)cubin_image, cubin_map_size);
+  }
+  CUDA_CHECK_AND_RETURN_NULL_ALLOW_THREADS(load_result);
   CUDA_CHECK_AND_RETURN_NULL_ALLOW_THREADS(
       cuModuleGetFunction(&fun, mod, name));
   // get allocated registers and spilled registers from the function
   CUDA_CHECK_AND_RETURN_NULL_ALLOW_THREADS(
       cuFuncGetAttribute(&n_regs, CU_FUNC_ATTRIBUTE_NUM_REGS, fun));
-  CUDA_CHECK_AND_RETURN_NULL_ALLOW_THREADS(
-      cuFuncGetAttribute(&n_spills, CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, fun));
+  // NVK reports CUDA_ERROR_NOT_SUPPORTED for LOCAL_SIZE_BYTES on kernels
+  // whose stack size cannot be derived (e.g. cubins that call libdevice
+  // helpers such as __cuda_sm20_div_s64).  Spill counts are informational
+  // only, so fall back to zero instead of failing the module load.
+  CUresult local_result =
+      cuFuncGetAttribute(&n_spills, CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, fun);
+  if (local_result != CUDA_SUCCESS)
+    n_spills = 0;
   n_spills /= 4;
   CUDA_CHECK_AND_RETURN_NULL_ALLOW_THREADS(cuFuncGetAttribute(
       &n_max_threads, CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK, fun));
